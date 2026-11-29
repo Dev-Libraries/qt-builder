@@ -26,8 +26,12 @@ on:
         description: 'Optional extra suffix tag (leave blank for default)'
         required: false
         default: ''
+      extra_modules:
+        description: 'Extra Qt modules built after the defaults, in this order (e.g., qtwebsockets qtcharts qt5compat)'
+        required: false
+        default: ''
       custom_cmake_flags:
-        description: 'Extra CMake flags (leave blank for default)'
+        description: 'Extra CMake flags for qtbase (leave blank for default)'
         required: false
         default: ''
 
@@ -50,9 +54,11 @@ jobs:
     container: ${{ inputs.target_platform == 'Ubuntu22.04-arm64' && 'ubuntu:22.04' || null }}
 
     steps:
-      - name: 1. Parse OS, Arch & set Release naming
+      - name: 1. Parse OS, Arch, modules & set Release naming
         id: meta
         shell: bash
+        env:
+          EXTRA_MODULES_INPUT: ${{ inputs.extra_modules }}
         run: |
           PLATFORM="${{ inputs.target_platform }}"
           RAW_OS="${PLATFORM%-*}"
@@ -75,13 +81,41 @@ jobs:
           PKG_NAME="libqt_${VER}"
           ZIP_NAME="${PKG_NAME}-${SUFFIX}.zip"
 
+          # Qt modules in build order: each one only depends on modules before it.
+          #   qtshadertools  : qsb shader tool, Qt Quick is not built without it
+          #   qtsvg          : SVG images and icons (also used by Quick and the Wayland decorations)
+          #   qtimageformats : WebP, TIFF, TGA, WBMP, ICNS image plugins
+          #   qtlanguageserver: lets qtdeclarative build qmlls (QML language server)
+          #   qtdeclarative  : Qml, Quick, QuickControls2, QuickWidgets, ...
+          #   qtwayland      : Wayland compositor + extra client shells / Adwaita decorations (Linux)
+          #   qttools        : Linguist (LinguistTools), Designer (UiTools), Assistant, qtdiag, ...
+          #   qttranslations : Qt's own translations (qtbase_*.qm, ...), needs qttools
+          MODULES="qtbase qtshadertools qtsvg qtimageformats qtlanguageserver qtdeclarative"
+          if [ "$OS_DIR" = "Linux" ]; then
+            MODULES="$MODULES qtwayland"
+          fi
+          MODULES="$MODULES qttools qttranslations qtserialport"
+
+          for MOD in $(echo "$EXTRA_MODULES_INPUT" | tr ',' ' '); do
+            if ! [[ "$MOD" =~ ^qt[a-z0-9]+$ ]]; then
+              echo "::error::Invalid extra module name: '$MOD'"
+              exit 1
+            fi
+            case " $MODULES " in
+              *" $MOD "*) ;;
+              *) MODULES="$MODULES $MOD" ;;
+            esac
+          done
+
           echo "Internal Dir: ${PKG_NAME}/${OS_DIR}/${ARCH_DIR}"
           echo "Output ZIP:   $ZIP_NAME"
+          echo "Modules:      $MODULES"
 
           echo "os_dir=$OS_DIR" >> $GITHUB_OUTPUT
           echo "arch_dir=$ARCH_DIR" >> $GITHUB_OUTPUT
           echo "pkg_name=$PKG_NAME" >> $GITHUB_OUTPUT
           echo "zip_name=$ZIP_NAME" >> $GITHUB_OUTPUT
+          echo "modules=$MODULES" >> $GITHUB_OUTPUT
 
       - name: 2. Install system build dependencies (Linux / Container)
         if: steps.meta.outputs.os_dir == 'Linux'
@@ -92,16 +126,30 @@ jobs:
             SUDO="sudo"
           fi
           export DEBIAN_FRONTEND=noninteractive
-          $SUDO apt-get update &&$SUDO apt-get install -y \
+          # Listed explicitly so the runner images and the bare ubuntu:22.04
+          # container produce the same feature set:
+          #   libwayland-dev           -> Wayland platform plugin (in qtbase since 6.10)
+          #   libegl-dev               -> EGL (wayland-egl, xcb-egl, eglfs)
+          #   libdrm-dev libgbm-dev    -> eglfs_kms (fullscreen without X11/Wayland)
+          #   libvulkan-dev            -> Vulkan support (QVulkanWindow, Qt Quick RHI)
+          #   libgtk-3-dev             -> GTK3 platform theme (native dialogs on GNOME)
+          #   libcups2-dev             -> CUPS print support
+          #   libatspi2.0-dev          -> accessibility (screen readers)
+          #   libssl-dev               -> OpenSSL TLS backend (HTTPS / QSslSocket)
+          #   libicu-dev libzstd-dev   -> ICU, zstd-compressed resources
+          $SUDO apt-get update && $SUDO apt-get install -y \
             build-essential python3-pip curl xz-utils pkg-config libudev-dev \
-            libgl1-mesa-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libgl1-mesa-dev libegl-dev libvulkan-dev libdrm-dev libgbm-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
             libfontconfig1-dev libfreetype-dev libx11-dev libx11-xcb-dev \
             libxext-dev libxfixes-dev libxi-dev libxrender-dev libxcb1-dev \
             libxcb-cursor-dev libxcb-glx0-dev libxcb-icccm4-dev libxcb-image0-dev \
             libxcb-keysyms1-dev libxcb-randr0-dev libxcb-render-util0-dev \
             libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev \
             libxcb-xfixes0-dev libxcb-xkb-dev libsm-dev libice-dev \
-            libdbus-1-dev libglib2.0-dev
+            libdbus-1-dev libglib2.0-dev \
+            libwayland-dev libgtk-3-dev libcups2-dev libatspi2.0-dev \
+            libssl-dev libicu-dev libzstd-dev
           pip3 install --upgrade cmake ninja || pip3 install --break-system-packages --upgrade cmake ninja
 
       - name: 3. Setup MSVC (Windows)
@@ -119,7 +167,7 @@ jobs:
             brew install ninja
           fi
 
-      - name: 5. Download qtbase & qtserialport ${{ inputs.qt_version }} sources
+      - name: 5. Download Qt ${{ inputs.qt_version }} sources
         shell: bash
         run: |
           VER="${{ inputs.qt_version }}"
@@ -132,25 +180,37 @@ jobs:
             curl -fL -o "${MOD}.tar.xz" "$URL_OFFICIAL" || curl -fL -o "${MOD}.tar.xz" "$URL_ARCHIVE"
             tar -xf "${MOD}.tar.xz"
             mv "${MOD}-everywhere-src-${VER}" "${MOD}-src"
+            rm -f "${MOD}.tar.xz"
           }
 
-          download_submodule "qtbase"
-          download_submodule "qtserialport"
+          for MOD in ${{ steps.meta.outputs.modules }}; do
+            download_submodule "$MOD"
+          done
 
-      - name: 6. Configure, Build & Install (qtbase + qtserialport)
+      - name: 6. Configure, Build & Install Qt modules
         shell: bash
         run: |
           PKG_DIR="$PWD/dist/${{ steps.meta.outputs.pkg_name }}"
           INSTALL_DIR="${PKG_DIR}/${{ steps.meta.outputs.os_dir }}/${{ steps.meta.outputs.arch_dir }}"
+          OS_DIR="${{ steps.meta.outputs.os_dir }}"
           EXTRA_FLAGS="${{ inputs.custom_cmake_flags }}"
 
-          if [ "${{ steps.meta.outputs.os_dir }}" = "MacOS" ]; then
+          MISSING=0
+          require() {
+            # $1: what it is, $2: glob relative to the install dir
+            if ! compgen -G "$INSTALL_DIR/$2" > /dev/null; then
+              echo "::error::$1 was not built ($2 not found in the install dir)."
+              MISSING=1
+            fi
+          }
+
+          if [ "$OS_DIR" = "MacOS" ]; then
             if [ "${{ steps.meta.outputs.arch_dir }}" = "amd64" ]; then
               EXTRA_FLAGS="$EXTRA_FLAGS -DCMAKE_OSX_ARCHITECTURES=x86_64"
             else
               EXTRA_FLAGS="$EXTRA_FLAGS -DCMAKE_OSX_ARCHITECTURES=arm64"
             fi
-          elif [ "${{ steps.meta.outputs.os_dir }}" = "Linux" ]; then
+          elif [ "$OS_DIR" = "Linux" ]; then
             EXTRA_FLAGS="$EXTRA_FLAGS -DQT_FEATURE_xcb=ON"
           fi
 
@@ -164,25 +224,59 @@ jobs:
 
           cmake --build build-qtbase --parallel
           cmake --install build-qtbase
+          rm -rf build-qtbase
 
-          if [ "${{ steps.meta.outputs.os_dir }}" = "Linux" ] && [ ! -f "$INSTALL_DIR/plugins/platforms/libqxcb.so" ]; then
-            echo "::error::libqxcb.so was not built! Check XCB dependencies."
-            exit 1
+          # Fail fast on missing qtbase features before spending time on the other modules.
+          if [ "$OS_DIR" = "Linux" ]; then
+            require "XCB platform plugin"     "plugins/platforms/libqxcb.so"
+            require "Wayland platform plugin" "plugins/platforms/libqwayland*.so"
+            require "GTK3 platform theme"     "plugins/platformthemes/libqgtk3.so"
+            require "CUPS print support"      "plugins/printsupport/libcupsprintersupport.so"
+            require "OpenSSL TLS backend"     "plugins/tls/libqopensslbackend.so"
+            [ "$MISSING" = 0 ] || { echo "::error::Check the Linux build dependencies in step 2."; exit 1; }
           fi
 
-          if [ "${{ steps.meta.outputs.os_dir }}" = "Windows" ]; then
+          if [ "$OS_DIR" = "Windows" ]; then
             QT_CMAKE="$INSTALL_DIR/bin/qt-cmake.bat"
           else
             QT_CMAKE="$INSTALL_DIR/bin/qt-cmake"
           fi
 
-          "$QT_CMAKE" -S qtserialport-src -B build-qtserialport -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DQT_BUILD_TESTS=OFF \
-            -DQT_BUILD_EXAMPLES=OFF
+          # Each add-on module is built against the installed qtbase and installs
+          # into the same prefix.
+          build_module() {
+            local MOD="$1"
+            shift
+            "$QT_CMAKE" -S "${MOD}-src" -B "build-${MOD}" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DQT_BUILD_TESTS=OFF \
+              -DQT_BUILD_EXAMPLES=OFF \
+              "$@"
 
-          cmake --build build-qtserialport --parallel
-          cmake --install build-qtserialport
+            cmake --build "build-${MOD}" --parallel
+            cmake --install "build-${MOD}"
+            rm -rf "build-${MOD}"
+          }
+
+          for MOD in ${{ steps.meta.outputs.modules }}; do
+            case "$MOD" in
+              qtbase)  ;;  # built above
+              # QDoc and the clang-based lupdate parser would link the runner's
+              # libclang, which is not shipped in the package.
+              qttools) build_module "$MOD" -DFEATURE_clang=OFF ;;
+              *)       build_module "$MOD" ;;
+            esac
+          done
+
+          for PKG in ShaderTools Svg SvgWidgets Qml Quick QuickControls2 QuickWidgets LinguistTools UiTools SerialPort; do
+            require "Qt6::$PKG" "lib/cmake/Qt6$PKG/Qt6${PKG}Config.cmake"
+          done
+          require "SVG image plugin"     "plugins/imageformats/*qsvg*"
+          require "WebP image plugin"    "plugins/imageformats/*qwebp*"
+          require "SVG icon engine"      "plugins/iconengines/*qsvgicon*"
+          require "QML language server"  "bin/qmlls*"
+          require "Qt translations"      "translations/qtbase_*.qm"
+          [ "$MISSING" = 0 ] || exit 1
 
       - name: 7. Export runtime dependencies & root install_deps.sh (Linux)
         if: steps.meta.outputs.os_dir == 'Linux'
@@ -277,12 +371,13 @@ jobs:
           PKG_NAME="${{ steps.meta.outputs.pkg_name }}"
           VER="${{ inputs.qt_version }}"
 
-          python3 - "$PKG_NAME" "$VER" << 'PYEOF'
+          python3 - "$PKG_NAME" "$VER" "${{ steps.meta.outputs.modules }}" << 'PYEOF'
           import sys, textwrap
           from pathlib import Path
 
           pkg_name = sys.argv[1]
           ver = sys.argv[2]
+          modules = ", ".join(f"`{m}`" for m in sys.argv[3].split())
           pkg_dir = Path("dist") / pkg_name
 
           (pkg_dir / "CMakeLists.txt").write_text(textwrap.dedent("""\
@@ -322,7 +417,15 @@ jobs:
           (pkg_dir / "README.md").write_text(textwrap.dedent(f"""\
               # Prebuilt Qt {ver} (`{pkg_name}`)
 
-              Prebuilt Qt ({ver} with `qtserialport` & `xcb`) binaries structured for cross-platform CMake projects.
+              Prebuilt Qt {ver} shared libraries (Release) structured for cross-platform CMake projects.
+
+              ## Included modules
+
+              {modules}
+
+              This covers Core, Gui, Widgets, Network, Sql, Xml, Concurrent, DBus, OpenGL, PrintSupport, Test, Svg, Qml, Quick, Quick Controls, QuickWidgets, SerialPort, ShaderTools and the tools Designer, Linguist, Assistant, qmlls and windeployqt / macdeployqt. Qt's own translations are in `translations/`.
+
+              Linux builds include the xcb and Wayland platform plugins, eglfs, the GTK3 platform theme, CUPS print support, the OpenSSL TLS backend and accessibility (AT-SPI).
 
               ## Directory Structure
 
@@ -332,10 +435,12 @@ jobs:
               ├── README.md            # Integration and setup guide
               ├── install_deps.sh      # Runtime dependency installer (Linux builds only)
               └── <Windows|Linux|MacOS>/<Arch>/
-                  ├── bin/
+                  ├── bin/             # moc, rcc, uic, qmlls, Designer, Linguist, deploy tools, ...
                   ├── include/
                   ├── lib/
-                  └── plugins/
+                  ├── plugins/
+                  ├── qml/             # QML modules (QtQuick, QtQuick.Controls, ...)
+                  └── translations/    # qtbase_*.qm, qtdeclarative_*.qm, ...
               ```
 
               Multiple platform archives (e.g., `Windows-amd64`, `Ubuntu22.04-arm64`) can be extracted into the same `{pkg_name}/` root directory side by side under `Windows/`, `Linux/`, and `MacOS/`.
@@ -347,14 +452,14 @@ jobs:
 
               ```cmake
               add_subdirectory(ThirdParty/{pkg_name})
-              find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets SerialPort)
+              find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network Svg Qml Quick QuickWidgets SerialPort LinguistTools)
               ```
 
               The included `CMakeLists.txt` automatically resolves the matching `<Windows|Linux|MacOS>/<Arch>` path, appends it to `CMAKE_PREFIX_PATH`, and exposes `LIBQT_DIR`.
 
               ## Linux Target Setup (Including NVIDIA Jetson)
 
-              On clean Ubuntu or Jetson environments, required X11/XCB/OpenGL/udev runtime libraries may not be pre-installed. Run the bundled helper script from the package root before launching your application:
+              On clean Ubuntu or Jetson environments, required X11/XCB/Wayland/OpenGL/udev runtime libraries may not be pre-installed. Run the bundled helper script from the package root before launching your application:
 
               ```bash
               chmod +x install_deps.sh
@@ -362,14 +467,25 @@ jobs:
               ```
 
               This script detects the current architecture, reads `Linux/<Arch>/apt-runtime-deps.txt`, and installs only the required runtime packages via `apt-get`.
+
+              ## Verifying the download
+
+              Each archive on the release page has a matching `.sha256` file:
+
+              ```bash
+              sha256sum -c {pkg_name}-<Platform>.zip.sha256
+              ```
           """), encoding="utf-8")
           PYEOF
 
-      - name: 9. Package ZIP archive
+      - name: 9. Package ZIP archive & checksum
         shell: bash
         run: |
-          cd dist
-          cmake -E tar "cfv" "../${{ steps.meta.outputs.zip_name }}" --format=zip "${{ steps.meta.outputs.pkg_name }}"
+          ZIP_NAME="${{ steps.meta.outputs.zip_name }}"
+          (cd dist && cmake -E tar "cf" "../${ZIP_NAME}" --format=zip "${{ steps.meta.outputs.pkg_name }}")
+          cmake -E sha256sum "$ZIP_NAME" > "${ZIP_NAME}.sha256"
+          ls -l "$ZIP_NAME"
+          cat "${ZIP_NAME}.sha256"
 
       - name: 10. Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
@@ -377,4 +493,6 @@ jobs:
           tag_name: v${{ inputs.qt_version }}
           name: Qt ${{ inputs.qt_version }}
           draft: false
-          files: ${{ steps.meta.outputs.zip_name }}
+          files: |
+            ${{ steps.meta.outputs.zip_name }}
+            ${{ steps.meta.outputs.zip_name }}.sha256
